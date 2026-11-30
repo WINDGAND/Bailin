@@ -10,6 +10,10 @@ import type {
 } from "@bailin/character-protocol";
 import { RESEARCH_AGENT_LABELS, mergeAtlasRuntimeDefaults } from "@bailin/character-protocol";
 import type { ProfileChangeRecord, UserProfile } from "../../shared/ipc-contract.js";
+import {
+  migrateRetiredImageModels,
+  type ImageGenerationConfig
+} from "../adapters/image-generation-adapter.js";
 import { emptyProfile, normalizeProfile } from "../../shared/profile.js";
 import {
   buildSortOrderBackfill,
@@ -204,6 +208,30 @@ export class LocalVault {
     `);
     this.ensureCharacterSortOrderColumn();
     this.backfillChatSessions();
+    this.migrateRetiredImageModelsSetting();
+  }
+
+  /**
+   * 把旧配置里已停服的生图模型（gpt-image-1-mini 等）迁到 gpt-image-2.6。
+   * 仅处理复用 LLM Provider 的默认配置；用户自定义 baseUrl 时可能仍由中转商提供旧模型，
+   * 不动他们的选择。幂等，失败时保留原配置并打日志，不能让启动挂掉。
+   */
+  private migrateRetiredImageModelsSetting(): void {
+    const raw = this.getSetting("image_provider_json");
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as ImageGenerationConfig;
+      if (!parsed || typeof parsed !== "object" || !parsed.tiers) return;
+      if (parsed.useLLMProvider === false) return;
+      const { config, changed } = migrateRetiredImageModels(parsed);
+      if (!changed) return;
+      this.setSetting("image_provider_json", JSON.stringify(config));
+      console.info("[local-vault] migrated retired image models to gpt-image-2.6");
+    } catch (e) {
+      console.warn(
+        `[local-vault] failed to migrate retired image models: ${e instanceof Error ? e.message : String(e)}`
+      );
+    }
   }
 
   /** 旧库补 sort_order，并按当时的 updated_at DESC 回填，保持迁移瞬间顺序不变。 */

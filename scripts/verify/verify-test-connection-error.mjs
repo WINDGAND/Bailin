@@ -89,6 +89,31 @@ try {
     `got error=${JSON.stringify(netResult.error)}`
   );
 
+  // Case 2b: undici 真实形态——外层只有 TypeError("fetch failed")，
+  // 真实错误码在 cause 链里；不能把裸的 "fetch failed" 丢给聊天窗。
+  globalThis.fetch = async () => {
+    const cause = Object.assign(new Error("Connect Timeout Error"), {
+      code: "UND_ERR_CONNECT_TIMEOUT",
+      hostname: "api.ohmygpt.com"
+    });
+    throw new TypeError("fetch failed", { cause });
+  };
+  const causeResult = await new LLMAdapter(provider).testConnection();
+  check("网络异常（cause 链）时 ok 必须是 false", causeResult.ok === false);
+  check(
+    "错误信息应展开 undici 的 cause.code，而不是裸的 fetch failed",
+    typeof causeResult.error === "string" &&
+      causeResult.error.includes("UND_ERR_CONNECT_TIMEOUT") &&
+      causeResult.error.includes("api.ohmygpt.com") &&
+      causeResult.error !== "fetch failed",
+    `got error=${JSON.stringify(causeResult.error)}`
+  );
+  check(
+    "错误信息应翻译成可执行的排查提示",
+    typeof causeResult.error === "string" && causeResult.error.includes("代理/VPN"),
+    `got error=${JSON.stringify(causeResult.error)}`
+  );
+
   // Case 3: HTTP 429（限流/余额不足）——文案要能区分开，不能和 401 混在一起。
   globalThis.fetch = async () =>
     new Response("Too many requests, please slow down", {
