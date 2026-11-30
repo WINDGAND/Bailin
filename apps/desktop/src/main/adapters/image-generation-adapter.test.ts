@@ -4,7 +4,10 @@ import {
   DEFAULT_IMAGE_GENERATION_CONFIG,
   ImageGenerationAdapter,
   dashScopeMultimodalGenerationUrl,
+  migrateRetiredImageModels,
+  modelSupportsTransparent,
   normalizeDashScopeImageModel,
+  qualifyImageModelForBaseUrl,
   toDashScopeSize
 } from "./image-generation-adapter.js";
 
@@ -36,6 +39,66 @@ describe("toDashScopeSize", () => {
   it("converts openai size for max/plus presets", () => {
     assert.equal(toDashScopeSize("1024x1024", "qwen-image-max"), "1328*1328");
     assert.equal(toDashScopeSize("1024x1024", "qwen-image-2.0"), "1024*1024");
+  });
+});
+
+describe("migrateRetiredImageModels", () => {
+  it("migrates retired OpenAI image models and leaves custom relays alone", () => {
+    const { config, changed } = migrateRetiredImageModels({
+      ...DEFAULT_IMAGE_GENERATION_CONFIG,
+      tiers: {
+        economy: { ...DEFAULT_IMAGE_GENERATION_CONFIG.tiers.economy, model: "gpt-image-1-mini" },
+        standard: { ...DEFAULT_IMAGE_GENERATION_CONFIG.tiers.standard, model: "gpt-image-2" },
+        premium: { ...DEFAULT_IMAGE_GENERATION_CONFIG.tiers.premium, model: "gpt-image-2" }
+      }
+    });
+
+    assert.equal(changed, true);
+    assert.equal(config.tiers.economy.model, "gpt-image-2.6-flare");
+    assert.equal(config.tiers.standard.model, "gpt-image-2.6-flare");
+    assert.equal(config.tiers.premium.model, "gpt-image-2.6-sunburst");
+    assert.equal(config.tiers.standard.estimatedCostUsd, 0.044);
+
+    const custom = migrateRetiredImageModels({
+      ...DEFAULT_IMAGE_GENERATION_CONFIG,
+      tiers: {
+        ...DEFAULT_IMAGE_GENERATION_CONFIG.tiers,
+        standard: { ...DEFAULT_IMAGE_GENERATION_CONFIG.tiers.standard, model: "qwen-image-max" }
+      }
+    });
+    assert.equal(custom.changed, false);
+    assert.equal(custom.config.tiers.standard.model, "qwen-image-max");
+  });
+});
+
+describe("qualifyImageModelForBaseUrl", () => {
+  it("adds the openai/ namespace only for OhMyGPT-style relays", () => {
+    assert.equal(
+      qualifyImageModelForBaseUrl("gpt-image-2.6-flare", "https://cfcus02.opapi.win/v1"),
+      "openai/gpt-image-2.6-flare"
+    );
+    assert.equal(
+      qualifyImageModelForBaseUrl("gpt-image-2.6-flare", "https://api.openai.com/v1"),
+      "gpt-image-2.6-flare"
+    );
+    assert.equal(
+      qualifyImageModelForBaseUrl("openai/gpt-image-2.6-flare", "https://api.ohmygpt.com/v1"),
+      "openai/gpt-image-2.6-flare"
+    );
+    assert.equal(
+      qualifyImageModelForBaseUrl("qwen-image-max", "https://api.ohmygpt.com/v1"),
+      "qwen-image-max"
+    );
+  });
+});
+
+describe("modelSupportsTransparent", () => {
+  it("allows gpt-image-2.6 but not gpt-image-2", () => {
+    assert.equal(modelSupportsTransparent("gpt-image-2.6-flare"), true);
+    assert.equal(modelSupportsTransparent("gpt-image-2.6-sunburst"), true);
+    assert.equal(modelSupportsTransparent("openai/gpt-image-2.6-flare"), true);
+    assert.equal(modelSupportsTransparent("gpt-image-2"), false);
+    assert.equal(modelSupportsTransparent("qwen-image-max"), false);
   });
 });
 

@@ -63,7 +63,68 @@ function mergeChatFetchSignal(userSignal?: AbortSignal): AbortSignal {
   return ac.signal;
 }
 
-function fetchErrorMessage(e: unknown): string {
+/**
+ * undici 的网络异常统一是 `TypeError: fetch failed`，真实原因（DNS 失败、连接超时、
+ * 证书错误等）藏在 `error.cause` 链里。这里逐层取出 code / hostname / message，
+ * 否则用户只能在聊天窗看到一句毫无信息量的 "fetch failed"。
+ */
+interface FetchCauseInfo {
+  code?: string;
+  message?: string;
+  hostname?: string;
+}
+
+function collectFetchCause(e: unknown): FetchCauseInfo {
+  const info: FetchCauseInfo = {};
+  let current: unknown = e;
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth++) {
+    const node = current as {
+      code?: unknown;
+      message?: unknown;
+      hostname?: unknown;
+      cause?: unknown;
+    };
+    if (!info.code && typeof node.code === "string") info.code = node.code;
+    if (!info.hostname && typeof node.hostname === "string") info.hostname = node.hostname;
+    if (
+      !info.message &&
+      typeof node.message === "string" &&
+      node.message.trim() &&
+      node.message !== "fetch failed"
+    ) {
+      info.message = node.message;
+    }
+    current = node.cause;
+  }
+  return info;
+}
+
+/** 把常见网络错误码翻译成用户能听懂、能自助排查的一句话。 */
+function explainFetchCause(code: string | undefined): string {
+  switch (code) {
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+      return "域名解析失败，可能是网络断开或 DNS 被污染";
+    case "ECONNREFUSED":
+      return "连接被拒绝，目标端口不可达";
+    case "ECONNRESET":
+      return "连接被重置，可能被防火墙/代理中断";
+    case "ETIMEDOUT":
+    case "UND_ERR_CONNECT_TIMEOUT":
+      return "连接超时，常见于地区网络限制、防火墙拦截或代理/VPN 未生效";
+    case "CERT_HAS_EXPIRED":
+    case "UNABLE_TO_VERIFY_LEAF_SIGNATURE":
+    case "SELF_SIGNED_CERT_IN_CHAIN":
+    case "DEPTH_ZERO_SELF_SIGNED_CERT":
+      return "TLS 证书校验失败，可能是代理劫持或不安全的中转地址";
+    case "UND_ERR_SOCKET":
+      return "连接中途断开";
+    default:
+      return "";
+  }
+}
+
+function fetchErrorMessage(e: unknown, url?: string): string {
   if (e instanceof Error) {
     if (e.name === "TimeoutError" || e.message.includes("timeout")) {
       return "模型响应超时（90s），请检查网络或 API 配置后重试";
@@ -71,9 +132,39 @@ function fetchErrorMessage(e: unknown): string {
     if (e.name === "AbortError") {
       return "请求已取消";
     }
-    return e.message;
   }
-  return String(e);
+
+  const cause = collectFetchCause(e);
+  let host = cause.hostname;
+  if (!host && url) {
+    try {
+      host = new URL(url).host;
+    } catch {
+      // 非法 URL：保留 undefined，下面文案会退化成「上游服务」。
+    }
+  }
+
+  const stripFetchPrefix = (s: string) => s.trim().replace(/^fetch failed:?\s*/i, "").trim();
+  const raw = e instanceof Error ? stripFetchPrefix(e.message) : String(e);
+  const details = [explainFetchCause(cause.code), stripFetchPrefix(cause.message ?? ""), raw]
+    .filter((s, i, arr) => s.length > 0 && arr.indexOf(s) === i);
+  const codeTag = cause.code ? `（${cause.code}）` : "";
+  const target = host ? `上游服务 ${host}` : "上游服务";
+
+  return `无法连接${target}${codeTag}${details.length ? `：${details.join("；")}` : ""}。请检查网络连接、代理/VPN 是否生效，以及 API Base URL 是否可访问。`;
+}
+
+/**
+ * 网络失败时同时写入 main.log，方便用户直接发日志定位（聊天窗只显示短文案）。
+ * 不记录 headers / API Key。
+ */
+function logFetchFailure(url: string, e: unknown): string {
+  const message = fetchErrorMessage(e, url);
+  const cause = collectFetchCause(e);
+  const line = `[LLM.network] FAIL url=${url} code=${cause.code ?? "UNKNOWN"} cause="${(cause.message ?? "").slice(0, 200)}" => "${message.slice(0, 300)}"`;
+  console.warn(line);
+  getElectronLog()?.warn(line);
+  return message;
 }
 
 export type ChatChunk =
@@ -610,7 +701,7 @@ export class LLMAdapter {
       yield {
         kind: "error",
         code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
-        message: fetchErrorMessage(e)
+        message: logFetchFailure(url, e)
       };
       return;
     }
@@ -696,7 +787,7 @@ export class LLMAdapter {
       yield {
         kind: "error",
         code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
-        message: fetchErrorMessage(e)
+        message: logFetchFailure(url, e)
       };
       return;
     }
@@ -855,6 +946,7 @@ export class LLMAdapter {
       const httpDt = Date.now() - startedAt;
       const isTimeout =
         e instanceof Error && (e.name === "TimeoutError" || e.message.includes("timeout"));
+      const message = logFetchFailure(url, e);
       logSearchCall({
         requestId: req.requestLabel,
         phase: "first",
@@ -864,12 +956,12 @@ export class LLMAdapter {
         httpStatus: 0,
         httpDt,
         ok: false,
-        errorPreview: "NETWORK: " + fetchErrorMessage(e)
+        errorPreview: "NETWORK: " + message
       });
       return {
         kind: "error",
         code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
-        message: fetchErrorMessage(e),
+        message,
         toolEvents: []
       };
     }
@@ -1015,7 +1107,7 @@ export class LLMAdapter {
       return {
         kind: "error",
         code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
-        message: fetchErrorMessage(e),
+        message: logFetchFailure(url, e),
         toolEvents: []
       };
     }
@@ -1178,6 +1270,7 @@ export class LLMAdapter {
     } catch (e) {
       const httpDt = Date.now() - startedAt;
       const isTimeout = e instanceof Error && (e.name === "TimeoutError" || e.message.includes("timeout"));
+      const message = logFetchFailure(url, e);
       logSearchCall({
         requestId,
         phase,
@@ -1187,12 +1280,12 @@ export class LLMAdapter {
         httpStatus: 0,
         httpDt,
         ok: false,
-        errorPreview: "NETWORK: " + fetchErrorMessage(e)
+        errorPreview: "NETWORK: " + message
       });
       return {
         kind: "error",
         code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
-        message: fetchErrorMessage(e),
+        message,
         toolEvents: []
       };
     }
@@ -1352,7 +1445,7 @@ export class LLMAdapter {
       return {
         kind: "error",
         code: isTimeout ? "TIMEOUT" : "NETWORK_ERROR",
-        message: fetchErrorMessage(e),
+        message: logFetchFailure(url, e),
         toolEvents: []
       };
     }

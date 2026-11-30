@@ -53,24 +53,28 @@ export interface ImageGenerationConfig {
  * 出厂默认值：基于 [costgoat.com / openai-images](https://costgoat.com/pricing/openai-images)
  * 和 [explainx hatch-pet](https://explainx.ai/skills/openai/skills/hatch-pet) 的公开价格估算。
  * 用户可在 Settings 中改成本地中转商支持的任意模型名。
+ *
+ * 2026-11 更新：gpt-image-1 / 1-mini / 1.5 于 2026-12-01 停服，gpt-image-2 于
+ * 2027-02-10 停服；官方替代是 gpt-image-2.6-flare（快、便宜）和
+ * gpt-image-2.6-sunburst（细节/编辑更稳），两者都支持透明背景。
  */
 export const DEFAULT_IMAGE_TIERS: Record<ImageTierName, ImageTierConfig> = {
   economy: {
-    model: "gpt-image-1-mini",
+    model: "gpt-image-2.6-flare",
     paramMode: "openaiImages",
     size: "1024x1024",
     quality: "low",
     estimatedCostUsd: 0.005
   },
   standard: {
-    model: "gpt-image-2",
+    model: "gpt-image-2.6-flare",
     paramMode: "openaiImages",
     size: "1024x1024",
     quality: "medium",
-    estimatedCostUsd: 0.032
+    estimatedCostUsd: 0.044
   },
   premium: {
-    model: "gpt-image-2",
+    model: "gpt-image-2.6-sunburst",
     paramMode: "openaiImages",
     size: "1024x1536",
     quality: "high",
@@ -83,6 +87,81 @@ export const DEFAULT_IMAGE_GENERATION_CONFIG: ImageGenerationConfig = {
   tiers: DEFAULT_IMAGE_TIERS,
   defaultTier: "standard"
 };
+
+/**
+ * 已停服 / 已弃用的生图模型 → 当前替代。
+ *
+ * 只做精确匹配，避免把用户自定义的中转模型名（qwen-image-max / seedream-* 等）
+ * 误伤成 OpenAI 模型。gpt-image-2 在 premium 档映射到画质更高的 sunburst，
+ * 其余档位统一用更快的 flare。
+ */
+const RETIRED_IMAGE_MODEL_REPLACEMENTS: Readonly<Record<string, string>> = {
+  "gpt-image-1": "gpt-image-2.6-flare",
+  "gpt-image-1-mini": "gpt-image-2.6-flare",
+  "gpt-image-1.5": "gpt-image-2.6-flare",
+  "chatgpt-image-latest": "gpt-image-2.6-flare",
+  "gpt-image-2": "gpt-image-2.6-flare",
+  "gpt-image-2-2026-04-21": "gpt-image-2.6-flare"
+};
+
+/**
+ * OhMyGPT 等中转站的模型 ID 是命名空间形式（`openai/gpt-image-2.6-flare`），
+ * 而 OpenAI 官方直连使用无前缀名（`gpt-image-2.6-flare`）。
+ *
+ * 配置里统一保存官方无前缀名（便于 OpenAI 直连），请求时再按 baseUrl 补前缀；
+ * 用户自己填了 `openai/...` 或其它带 `/` 的模型名时保持原样。
+ */
+export function qualifyImageModelForBaseUrl(model: string, baseUrl: string): string {
+  const trimmed = model.trim();
+  if (!trimmed || trimmed.includes("/")) return trimmed;
+  if (!/^(gpt-image|dall-e|chatgpt-image)/i.test(trimmed)) return trimmed;
+  if (!/ohmygpt\.com|opapi\.win|ohmycdn\.com|hash070\.com/i.test(baseUrl)) return trimmed;
+  return `openai/${trimmed}`;
+}
+
+export function tierWithResolvedImageModel(
+  tier: ImageTierConfig,
+  baseUrl: string
+): ImageTierConfig {
+  const model = qualifyImageModelForBaseUrl(tier.model, baseUrl);
+  return model === tier.model ? tier : { ...tier, model };
+}
+
+function replacementImageModel(model: string, tier: ImageTierName): string {
+  const key = model.trim().toLowerCase();
+  const replacement = RETIRED_IMAGE_MODEL_REPLACEMENTS[key];
+  if (!replacement) return model;
+  if (tier === "premium" && key.startsWith("gpt-image-2")) {
+    return "gpt-image-2.6-sunburst";
+  }
+  return replacement;
+}
+
+/**
+ * 一次性把旧配置里已停服/已弃用的模型换成 2.6 系列。
+ * 幂等：已经是 2.6 / 自定义模型时原样返回。
+ */
+export function migrateRetiredImageModels(config: ImageGenerationConfig): {
+  config: ImageGenerationConfig;
+  changed: boolean;
+} {
+  let changed = false;
+  const tiers = { ...config.tiers };
+  for (const tier of Object.keys(tiers) as ImageTierName[]) {
+    const current = tiers[tier];
+    const nextModel = replacementImageModel(current.model, tier);
+    if (nextModel !== current.model) {
+      // 模型换了，旧的单价估算也失效；顺手更新成该档的新默认估算。
+      tiers[tier] = {
+        ...current,
+        model: nextModel,
+        estimatedCostUsd: DEFAULT_IMAGE_TIERS[tier].estimatedCostUsd
+      };
+      changed = true;
+    }
+  }
+  return changed ? { config: { ...config, tiers }, changed } : { config, changed };
+}
 
 export interface ImageGenerationRequest {
   prompt: string;
@@ -192,8 +271,9 @@ export class ImageGenerationAdapter {
     }
     const supportsTransparent = modelSupportsTransparent(tier.model);
     const transparent = req.transparentBackground === true && supportsTransparent;
+    const requestTier = tierWithResolvedImageModel(tier, resolved.baseUrl);
     const body = buildTierRequestBody(
-      tier,
+      requestTier,
       req.prompt,
       { size: req.size, quality: req.quality },
       { transparentBackground: transparent }
@@ -205,7 +285,7 @@ export class ImageGenerationAdapter {
       label: req.requestLabel ?? "anon",
       endpoint: "generations" as const,
       url: requestUrl,
-      model: tier.model,
+      model: requestTier.model,
       tier: tierName,
       bodyKeys: Object.keys(body),
       supportsTransparent,
@@ -247,7 +327,7 @@ export class ImageGenerationAdapter {
         note: "first try rejected by provider, retry without background:transparent"
       });
       const retryBody = buildTierRequestBody(
-        tier,
+        requestTier,
         req.prompt,
         { size: req.size, quality: req.quality },
         { transparentBackground: false }
@@ -293,10 +373,11 @@ export class ImageGenerationAdapter {
     }
     const supportsTransparent = modelSupportsTransparent(tier.model);
     const wantTransparent = req.transparentBackground === true && supportsTransparent;
+    const requestTier = tierWithResolvedImageModel(tier, resolved.baseUrl);
 
     const buildForm = async (transparent: boolean): Promise<FormData> => {
       const body = buildTierRequestBody(
-        tier,
+        requestTier,
         req.prompt,
         { size: req.size, quality: req.quality },
         { transparentBackground: transparent }
@@ -319,7 +400,7 @@ export class ImageGenerationAdapter {
     };
 
     const previewBody = buildTierRequestBody(
-      tier,
+      requestTier,
       req.prompt,
       { size: req.size, quality: req.quality },
       { transparentBackground: wantTransparent }
@@ -331,7 +412,7 @@ export class ImageGenerationAdapter {
       label: req.requestLabel ?? "anon",
       endpoint: "edits" as const,
       url: requestUrl,
-      model: tier.model,
+      model: requestTier.model,
       tier: tierName,
       bodyKeys: [
         ...Object.keys(previewBody),
@@ -1090,19 +1171,23 @@ async function fetchUrlBuffer(url: string): Promise<Buffer | null> {
 /**
  * 已知支持 `background:"transparent"` 的生图模型清单（白名单）。
  *
- * 实测：
+ * 实测 / 官方文档：
  *   ✅ gpt-image-1, gpt-image-1-mini → 接受 background:transparent，返回透明 PNG
+ *   ✅ gpt-image-2.6-flare / gpt-image-2.6-sunburst → 支持 transparent（PNG/WebP）
  *   ❌ gpt-image-2 → HTTP 400 "Transparent background is not supported for this model"
  *
  * 其它 provider 模型默认按"不支持"处理；adapter 在 transparent=true 时会自动 fallback。
  */
 const TRANSPARENT_BG_MODELS: ReadonlyArray<string> = [
   "gpt-image-1",
-  "gpt-image-1-mini"
+  "gpt-image-1-mini",
+  "gpt-image-2.6-flare",
+  "gpt-image-2.6-sunburst"
 ];
 
 export function modelSupportsTransparent(model: string): boolean {
-  const lower = model.toLowerCase();
+  // 兼容中转站的命名空间形式：openai/gpt-image-2.6-flare。
+  const lower = model.toLowerCase().replace(/^[^/]+\//, "");
   return TRANSPARENT_BG_MODELS.some((m) => lower === m || lower.startsWith(m + "-"));
 }
 

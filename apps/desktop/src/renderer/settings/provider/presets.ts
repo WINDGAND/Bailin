@@ -100,21 +100,21 @@ export const DEFAULT_IMAGE_CONFIG: ImageGenerationConfigDTO = {
   defaultTier: "standard",
   tiers: {
     economy: {
-      model: "gpt-image-1-mini",
+      model: "gpt-image-2.6-flare",
       paramMode: "openaiImages",
       size: "1024x1024",
       quality: "low",
       estimatedCostUsd: 0.005
     },
     standard: {
-      model: "gpt-image-2",
+      model: "gpt-image-2.6-flare",
       paramMode: "openaiImages",
       size: "1024x1024",
       quality: "medium",
-      estimatedCostUsd: 0.032
+      estimatedCostUsd: 0.044
     },
     premium: {
-      model: "gpt-image-2",
+      model: "gpt-image-2.6-sunburst",
       paramMode: "openaiImages",
       size: "1024x1536",
       quality: "high",
@@ -208,7 +208,7 @@ export const SINGLE_KEY_EXAMPLE_STACK = {
   chat: { model: "deepseek-v4-flash", role: "chat" as const },
   vision: { model: "bytedance/doubao-seed-2.0-lite-260428", role: "vision" as const },
   webSearch: { model: "gpt-4o-mini", role: "webSearch" as const },
-  imageGen: { model: "gpt-image-2", tier: "standard", role: "imageGen" as const }
+  imageGen: { model: "gpt-image-2.6-flare", tier: "standard", role: "imageGen" as const }
 };
 
 export type ModelRoleId = "chat" | "vision" | "webSearch" | "imageGen";
